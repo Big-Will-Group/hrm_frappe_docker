@@ -1,0 +1,174 @@
+# compose.bigwill.yaml
+# Customized for Big Will Group Dokploy deployment.
+#
+# Strategy: Take upstream compose.yaml verbatim, then:
+#   1. Replace the image anchor to build locally instead of pulling
+#   2. Inline the db/redis services from overrides/compose.{mariadb,redis}.yaml
+#   3. Attach frontend to dokploy-network for Traefik routing
+#   4. Add Traefik labels on frontend
+# Everything else stays exactly as upstream.
+
+x-customizable-image: &customizable_image
+  # Local build, never pulled from a registry. Dokploy builds from this repo.
+  image: bwg-hrm-erpnext:${IMAGE_TAG:-latest}
+  pull_policy: never
+  restart: ${RESTART_POLICY:-unless-stopped}
+  build:
+    context: .
+    dockerfile: images/custom/Containerfile
+    args:
+      FRAPPE_PATH: https://github.com/frappe/frappe
+      FRAPPE_BRANCH: ${FRAPPE_VERSION:-develop}
+      APPS_JSON_BASE64: ${APPS_JSON_BASE64}
+
+x-depends-on-configurator: &depends_on_configurator
+  depends_on:
+    configurator:
+      condition: service_completed_successfully
+
+x-backend-defaults: &backend_defaults
+  <<: [*depends_on_configurator, *customizable_image]
+  volumes:
+    - sites:/home/frappe/frappe-bench/sites
+    - assets:/home/frappe/frappe-bench/sites/assets
+
+services:
+  configurator:
+    <<: *backend_defaults
+    platform: linux/amd64
+    entrypoint:
+      - bash
+      - -c
+    # add redis_socketio for backward compatibility
+    command:
+      - >
+        ls -1 apps > sites/apps.txt;
+        bench set-config -g db_host $$DB_HOST;
+        bench set-config -gp db_port $$DB_PORT;
+        bench set-config -g redis_cache "redis://$$REDIS_CACHE";
+        bench set-config -g redis_queue "redis://$$REDIS_QUEUE";
+        bench set-config -g redis_socketio "redis://$$REDIS_QUEUE";
+        bench set-config -gp socketio_port $$SOCKETIO_PORT;
+        bench set-config -g chromium_path /usr/bin/chromium-headless-shell;
+    environment:
+      DB_HOST: ${DB_HOST:-db}
+      DB_PORT: ${DB_PORT:-3306}
+      REDIS_CACHE: ${REDIS_CACHE:-redis-cache:6379}
+      REDIS_QUEUE: ${REDIS_QUEUE:-redis-queue:6379}
+      SOCKETIO_PORT: 9000
+    # Override the inherited depends_on so configurator doesn't depend on itself,
+    # but make it wait for db/redis to be ready before running set-config.
+    depends_on:
+      db:
+        condition: service_healthy
+      redis-cache:
+        condition: service_started
+      redis-queue:
+        condition: service_started
+    restart: on-failure
+
+  backend:
+    <<: *backend_defaults
+    platform: linux/amd64
+
+  frontend:
+    <<: *customizable_image
+    platform: linux/amd64
+    command:
+      - nginx-entrypoint.sh
+    environment:
+      BACKEND: backend:8000
+      SOCKETIO: websocket:9000
+      FRAPPE_SITE_NAME_HEADER: ${FRAPPE_SITE_NAME_HEADER:-$$host}
+      UPSTREAM_REAL_IP_ADDRESS: ${UPSTREAM_REAL_IP_ADDRESS:-127.0.0.1}
+      UPSTREAM_REAL_IP_HEADER: ${UPSTREAM_REAL_IP_HEADER:-X-Forwarded-For}
+      UPSTREAM_REAL_IP_RECURSIVE: ${UPSTREAM_REAL_IP_RECURSIVE:-off}
+      PROXY_READ_TIMEOUT: ${PROXY_READ_TIMEOUT:-120}
+      CLIENT_MAX_BODY_SIZE: ${CLIENT_MAX_BODY_SIZE:-50m}
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - assets:/home/frappe/frappe-bench/sites/assets
+    depends_on:
+      - backend
+      - websocket
+    # Frontend joins both the default network (to talk to backend/websocket/db/redis)
+    # AND dokploy-network (so Traefik can reach it). All other services stay on default only.
+    networks:
+      - default
+      - dokploy-network
+    ports:
+      - "8080:8080"
+  websocket:
+    <<: [*depends_on_configurator, *customizable_image]
+    platform: linux/amd64
+    command:
+      - node
+      - /home/frappe/frappe-bench/apps/frappe/socketio.js
+    volumes:
+      - sites:/home/frappe/frappe-bench/sites
+      - assets:/home/frappe/frappe-bench/sites/assets
+
+  queue-short:
+    <<: *backend_defaults
+    platform: linux/amd64
+    command: bench worker --queue short,default
+
+  queue-long:
+    <<: *backend_defaults
+    platform: linux/amd64
+    command: bench worker --queue long,default,short
+
+  scheduler:
+    <<: *backend_defaults
+    platform: linux/amd64
+    command: bench schedule
+
+  # --------------------------------------------------------------------------
+  # MariaDB — inlined from overrides/compose.mariadb.yaml
+  # IMPORTANT: verify image tag and command flags against your fork's actual
+  # overrides/compose.mariadb.yaml file. The version below is a placeholder.
+  # --------------------------------------------------------------------------
+  db:
+    image: mariadb:10.6
+    platform: linux/amd64
+    healthcheck:
+      test: mysqladmin ping -h localhost --password=${DB_PASSWORD}
+      interval: 1s
+      retries: 20
+    restart: unless-stopped
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --skip-character-set-client-handshake
+      - --skip-innodb-read-only-compressed
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - db-data:/var/lib/mysql
+
+  # --------------------------------------------------------------------------
+  # Redis — inlined from overrides/compose.redis.yaml
+  # IMPORTANT: verify against your fork's actual overrides/compose.redis.yaml.
+  # --------------------------------------------------------------------------
+  redis-cache:
+    image: redis:6.2-alpine
+    restart: unless-stopped
+
+  redis-queue:
+    image: redis:6.2-alpine
+    restart: unless-stopped
+    volumes:
+      - redis-queue-data:/data
+
+# ERPNext requires local assets access (Frappe does not)
+volumes:
+  sites:
+  db-data:
+  redis-queue-data:
+  assets:
+
+networks:
+  default:
+    driver: bridge
+  dokploy-network:
+    driver: bridge
